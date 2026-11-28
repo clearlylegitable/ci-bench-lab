@@ -63,10 +63,12 @@ async function fetchJson(url, headers) {
 
 function pickBySearch(items, title, tmdbId) {
   if (!items || items.length === 0) return null;
-  const byTmdb = items.find((it) => String(it.tmdb_id ?? it.tmdb_prefix ?? "") === String(tmdbId));
+  const idOf = (it) => String(it.tmdb_id || it.tmdb_prefix || "");
+  const byTmdb = items.find((it) => idOf(it) === String(tmdbId));
   if (byTmdb) return byTmdb;
-  const byTitle = items.find((it) => (it.title || "").toLowerCase() === title.toLowerCase());
-  return byTitle || items[0];
+  const wanted = title.trim().toLowerCase();
+  const byTitle = items.filter((it) => !Number(idOf(it)) && (it.title || "").trim().toLowerCase() === wanted);
+  return byTitle.length === 1 ? byTitle[0] : null;
 }
 
 function extractJsStringLiteral(html, varName) {
