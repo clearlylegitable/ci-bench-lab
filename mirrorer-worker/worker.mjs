@@ -253,33 +253,92 @@ async function downloadWithRetry(url, attempts = 6) {
   throw lastErr;
 }
 
+// uploadSegments mirrors the batching architecture the original
+// dispatch-worker uses -- a shared queue of downloaded-but-not-yet-committed
+// segments is drained into batches of up to BATCH_FILES items (or
+// BATCH_MB worth of bytes) per commit, and each commit is one POST to HF's
+// bucket API regardless of how many files it carries. Committing one file
+// per POST (the earlier version of this function) sends the exact same
+// total bytes but as hundreds of individual API calls per episode instead
+// of a handful of real batches -- HF's bucket endpoint rate-limits by
+// request count, not bytes, so that was hammering it into 429s the
+// original design never triggers.
+const WORKERS = 8;
+const BATCH_FILES = 192;
+const BATCH_MB = 384;
+const MIN_FILES = 16;
+const MIN_MB = 64;
+const AGE_MS = 1000;
+const BACKLOG = 256;
+
 async function uploadSegments(hf, segments, downloadConcurrency) {
-  const workers = Array.from({ length: Math.max(2, Math.min(12, Math.ceil(downloadConcurrency / 4))) }, () => new PyWorker());
+  const workers = Array.from({ length: WORKERS }, () => new PyWorker());
   const idle = [...workers];
   const dlGate = new Gate(downloadConcurrency);
+  const backlogGate = new Gate(BACKLOG);
   const results = new Array(segments.length);
 
-  async function commitOne(path, buf) {
-    const temp = `/tmp/mr_${randomBytes(8).toString("hex")}`;
-    await writeFile(temp, buf);
+  const queue = { items: [], bytes: 0, firstAt: 0 };
+  let pumpTimer = null;
+
+  function eligible(now) {
+    if (queue.items.length === 0) return false;
+    return queue.items.length >= MIN_FILES || queue.bytes >= MIN_MB * 1048576 || now - queue.firstAt >= AGE_MS;
+  }
+
+  function schedule(path, buf, onDone) {
+    if (queue.items.length === 0) queue.firstAt = performance.now();
+    queue.items.push({ path, buf, onDone });
+    queue.bytes += buf.length;
+    pump();
+  }
+
+  function pump() {
+    const now = performance.now();
+    while (idle.length > 0 && eligible(now)) {
+      const batch = [];
+      let bytes = 0;
+      while (queue.items.length > 0 && batch.length < BATCH_FILES && bytes < BATCH_MB * 1048576) {
+        const item = queue.items.shift();
+        batch.push(item);
+        bytes += item.buf.length;
+      }
+      queue.bytes -= bytes;
+      queue.firstAt = now;
+      void runBatch(idle.pop(), batch);
+    }
+    if (!pumpTimer && queue.items.length > 0) {
+      pumpTimer = setTimeout(() => {
+        pumpTimer = null;
+        pump();
+      }, 100);
+    }
+  }
+
+  async function runBatch(worker, batch) {
+    const temps = batch.map(() => `/tmp/mr_${randomBytes(8).toString("hex")}`);
     try {
+      await Promise.all(batch.map((b, i) => writeFile(temps[i], b.buf)));
       let lastErr;
       for (let attempt = 1; attempt <= 4; attempt++) {
-        const worker = idle.length > 0 ? idle.pop() : workers[0];
         try {
-          await worker.commit({ repo: hf.repo, token: hf.token, items: [{ path, tempPath: temp }] });
-          idle.push(worker);
-          return;
+          await worker.commit({ repo: hf.repo, token: hf.token, items: batch.map((b, i) => ({ path: b.path, tempPath: temps[i] })) });
+          lastErr = null;
+          break;
         } catch (e) {
           lastErr = e;
           worker.reset();
-          idle.push(worker);
-          await new Promise((r) => setTimeout(r, 2000 * attempt));
+          await new Promise((r) => setTimeout(r, 3000 * attempt));
         }
       }
-      throw lastErr;
+      if (lastErr) throw lastErr;
+      for (const b of batch) b.onDone(null);
+    } catch (e) {
+      for (const b of batch) b.onDone(e);
     } finally {
-      await unlink(temp).catch(() => {});
+      await Promise.all(temps.map((t) => unlink(t).catch(() => {})));
+      idle.push(worker);
+      pump();
     }
   }
 
@@ -287,14 +346,22 @@ async function uploadSegments(hf, segments, downloadConcurrency) {
     segments.map((seg, i) =>
       (async () => {
         await dlGate.acquire();
+        let buf;
         try {
-          const buf = await downloadWithRetry(seg.uri);
-          const path = randomBytes(16).toString("hex");
-          await commitOne(path, buf);
-          results[i] = { duration: seg.duration, url: directBlobUrl(hf.repo, path) };
+          buf = await downloadWithRetry(seg.uri);
         } finally {
           dlGate.release();
         }
+        const path = randomBytes(16).toString("hex");
+        await backlogGate.acquire();
+        try {
+          await new Promise((resolve, reject) => {
+            schedule(path, buf, (err) => (err ? reject(err) : resolve()));
+          });
+        } finally {
+          backlogGate.release();
+        }
+        results[i] = { duration: seg.duration, url: directBlobUrl(hf.repo, path) };
       })(),
     ),
   );
